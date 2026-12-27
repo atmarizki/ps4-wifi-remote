@@ -39,7 +39,10 @@ $(OUT_DIR):
 	@mkdir -p $(OUT_DIR)
 
 sce_sys:
-	@mkdir -p sce_sys
+	@mkdir -p sce_sys sce_sys/about
+
+sce_module:
+	@mkdir -p sce_module
 
 assets:
 	@mkdir -p assets
@@ -70,6 +73,8 @@ sce_sys/param.sfo: | sce_sys
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ CATEGORY --type Utf8 --maxsize 4 --value "gd"
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ CONTENT_ID --type Utf8 --maxsize 48 --value "$(CONTENT_ID)"
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ FORMAT --type Utf8 --maxsize 4 --value "obs"
+	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ PUBTOOLINFO --type Utf8 --maxsize 512 --value "sdk_ver=05050000"
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ SYSTEM_VER --type Integer --maxsize 4 --value 0
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ TITLE --type Utf8 --maxsize 128 --value "$(TITLE_NAME)"
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core sfo_setentry $@ TITLE_ID --type Utf8 --maxsize 12 --value "$(TITLE_ID)"
@@ -78,14 +83,27 @@ sce_sys/param.sfo: | sce_sys
 assets/ps4_wifi_remote.prx: ../plugin/bin/ps4_wifi_remote.prx | assets
 	cp $< $@
 
-pkg.gp4: eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/ps4_wifi_remote.prx
-	$(TOOLCHAIN)/bin/linux/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/ps4_wifi_remote.prx"
+stage_modules: | sce_module sce_sys
+	@LIBC=$$(find $(TOOLCHAIN) -name "libc.prx" | head -n 1); \
+	if [ -n "$$LIBC" ]; then cp "$$LIBC" sce_module/libc.prx; fi
+	@FIOS=$$(find $(TOOLCHAIN) -name "libSceFios2.prx" | head -n 1); \
+	if [ -n "$$FIOS" ]; then cp "$$FIOS" sce_module/libSceFios2.prx; fi
+	@RIGHT=$$(find $(TOOLCHAIN) -name "right.sprx" | head -n 1); \
+	if [ -n "$$RIGHT" ]; then cp "$$RIGHT" sce_sys/about/right.sprx; fi
+
+pkg.gp4: eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/ps4_wifi_remote.prx stage_modules
+	@FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/ps4_wifi_remote.prx"; \
+	if [ -f sce_sys/about/right.sprx ]; then FILES="$$FILES sce_sys/about/right.sprx"; fi; \
+	if [ -f sce_module/libc.prx ]; then FILES="$$FILES sce_module/libc.prx"; fi; \
+	if [ -f sce_module/libSceFios2.prx ]; then FILES="$$FILES sce_module/libSceFios2.prx"; fi; \
+	echo "Packaging files: $$FILES"; \
+	$(TOOLCHAIN)/bin/linux/create-gp4 -out $@ --content-id=$(CONTENT_ID) --files "$$FILES"
 
 $(OUT_DIR)/$(PKG_NAME): pkg.gp4 | $(OUT_DIR)
 	$(TOOLCHAIN)/bin/linux/PkgTool.Core pkg_build $< $(OUT_DIR)
 	@mv -f $(OUT_DIR)/$(CONTENT_ID).pkg $(OUT_DIR)/$(PKG_NAME) 2>/dev/null || true
 
 clean:
-	rm -rf $(BUILD_DIR) $(OUT_DIR) eboot.bin pkg.gp4 sce_sys assets
+	rm -rf $(BUILD_DIR) $(OUT_DIR) eboot.bin pkg.gp4 sce_sys sce_module assets
 
-.PHONY: all clean
+.PHONY: all clean stage_modules
