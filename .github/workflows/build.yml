@@ -1,0 +1,65 @@
+name: Build PS4 WiFi Remote (.prx + .pkg)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm make git curl jq tar unzip python3 libicu-dev
+
+      - name: Download and setup OpenOrbis PS4 Toolchain
+        run: |
+          mkdir -p /opt/OpenOrbis
+          ASSET_URL=$(curl -s https://api.github.com/repos/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".tar.gz")) | .browser_download_url' | head -n 1)
+          echo "Downloading OpenOrbis from: $ASSET_URL"
+          curl -L "$ASSET_URL" -o /tmp/openorbis.tar.gz
+          tar -xzf /tmp/openorbis.tar.gz -C /opt/OpenOrbis
+          TC_DIR=$(find /opt/OpenOrbis -maxdepth 3 -type d -name "OpenOrbis" -o -name "PS4Toolchain" | head -n 1)
+          if [ -z "$TC_DIR" ] || [ ! -d "$TC_DIR/include" ]; then
+            TC_DIR=$(dirname "$(find /opt/OpenOrbis -maxdepth 3 -name "link.x" | head -n 1)")
+          fi
+          echo "Detected OO_PS4_TOOLCHAIN=$TC_DIR"
+          chmod +x "$TC_DIR"/bin/linux/* || true
+          echo "OO_PS4_TOOLCHAIN=$TC_DIR" >> "$GITHUB_ENV"
+
+      - name: Build crtprx.o from GoldHEN Plugins SDK
+        run: |
+          git clone --depth 1 https://github.com/GoldHEN/GoldHEN_Plugins_SDK.git /tmp/GoldHEN_Plugins_SDK
+          cd /tmp/GoldHEN_Plugins_SDK
+          make -C source || make || true
+          CRT_FILE=$(find /tmp/GoldHEN_Plugins_SDK -name "crtprx.o" | head -n 1)
+          if [ -n "$CRT_FILE" ]; then
+            cp "$CRT_FILE" "$OO_PS4_TOOLCHAIN/lib/crtprx.o"
+          else
+            CRT_SRC=$(find /tmp/GoldHEN_Plugins_SDK -name "crtprx.*" | head -n 1)
+            clang --target=x86_64-pc-freebsd12-elf -fPIC -c "$CRT_SRC" -o "$OO_PS4_TOOLCHAIN/lib/crtprx.o"
+          fi
+          ls -la "$OO_PS4_TOOLCHAIN/lib/crtprx.o"
+
+      - name: Build GoldHEN background plugin (.prx)
+        run: |
+          make -C plugin
+
+      - name: Build PS4 Installer Package (.pkg)
+        run: |
+          make -C pkg_app
+
+      - name: Upload PS4_WiFi_Remote.pkg & ps4_wifi_remote.prx
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4-WiFi-Remote-Release
+          path: |
+            pkg_app/out/PS4_WiFi_Remote.pkg
+            plugin/bin/ps4_wifi_remote.prx
