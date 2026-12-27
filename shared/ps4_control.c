@@ -327,11 +327,22 @@ int ps4_close_running_game(void) {
     return -2;
 }
 
+static long ps4_raw_syscall(long num, long a1, long a2, long a3) {
+    long ret;
+    __asm__ volatile (
+        "syscall"
+        : "=a"(ret)
+        : "a"(num), "D"(a1), "S"(a2), "d"(a3)
+        : "rcx", "r11", "memory"
+    );
+    return ret;
+}
+
 static int call_syscore_fallback(int is_reboot) {
-    int evf = (int)syscall(540, "SceSysCoreReboot");
+    int evf = (int)ps4_raw_syscall(540, (long)"SceSysCoreReboot", 0, 0);
     if (evf >= 0) {
-        syscall(546, evf, 0x4000, 0);
-        syscall(541, evf);
+        ps4_raw_syscall(546, (long)evf, 0x4000, 0);
+        ps4_raw_syscall(541, (long)evf, 0, 0);
     }
     return kill(1, is_reboot ? 30 : 31);
 }
