@@ -10,13 +10,14 @@ import sys
 import zlib
 
 
-def write_png(path: str, width: int, height: int, rgba_rows: list[bytes]) -> None:
+def write_png(path: str, width: int, height: int, rgb_rows: list[bytes]) -> None:
     def chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
-    raw = b"".join(b"\x00" + row for row in rgba_rows)
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    raw = b"".join(b"\x00" + row for row in rgb_rows)
+    # Color type 2 = 24-bit RGB (required by PS4 icon0.png specification)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     png = (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -34,7 +35,7 @@ def generate_icon(out_path: str) -> None:
     rows: list[bytes] = []
 
     for y in range(h):
-        row = bytearray(w * 4)
+        row = bytearray(w * 3)
         t = y / float(h - 1)
         # PlayStation dark blue gradient background
         bg_r = int(10 + 12 * (1.0 - t))
@@ -47,7 +48,7 @@ def generate_icon(out_path: str) -> None:
             dist = math.hypot(dx, dy)
             angle = math.degrees(math.atan2(dy, dx))  # -180..180, up is -90
 
-            r, g, b, a = bg_r, bg_g, bg_b, 255
+            r, g, b = bg_r, bg_g, bg_b
 
             # Outer subtle ring
             if 220 <= math.hypot(x - w / 2.0, y - h / 2.0) <= 232:
@@ -71,11 +72,10 @@ def generate_icon(out_path: str) -> None:
             if abs(p_dx) <= 6 and -52 <= p_dy <= -6:
                 r, g, b = 0, 210, 255
 
-            idx = x * 4
+            idx = x * 3
             row[idx] = r
             row[idx + 1] = g
             row[idx + 2] = b
-            row[idx + 3] = a
 
         rows.append(bytes(row))
 
