@@ -12,7 +12,6 @@
 #include <sys/syscall.h>
 
 #include <orbis/libkernel.h>
-#include <orbis/NetCtl.h>
 
 typedef struct {
     uint32_t size;
@@ -377,15 +376,34 @@ int ps4_power_action(Ps4PowerAction action) {
     return ps4_power_action_safe(action, 1);
 }
 
+typedef union {
+    uint32_t device;
+    char ip_address[16];
+    char raw[128];
+} Ps4NetCtlInfo;
+
+typedef int (*fn_netctl_init_t)(void);
+typedef int (*fn_netctl_getinfo_t)(int code, Ps4NetCtlInfo *info);
+
 int ps4_get_ip_address(char *buf, size_t buf_len) {
     if (!buf || buf_len == 0) return -1;
     snprintf(buf, buf_len, "0.0.0.0");
-    sceNetCtlInit();
-    OrbisNetCtlInfo info;
-    memset(&info, 0, sizeof(info));
-    if (sceNetCtlGetInfo(ORBIS_NET_CTL_INFO_IP_ADDRESS, &info) == 0 && info.ip_address[0] != '\0') {
-        snprintf(buf, buf_len, "%s", info.ip_address);
-        return 0;
+
+    int mod = sceKernelLoadStartModule("/system/common/lib/libSceNetCtl.sprx", 0, NULL, 0, NULL, NULL);
+    if (mod < 0) mod = sceKernelLoadStartModule("libSceNetCtl.sprx", 0, NULL, 0, NULL, NULL);
+    if (mod < 0) return -1;
+
+    void *sym_init = NULL, *sym_info = NULL;
+    if (sceKernelDlsym(mod, "sceNetCtlInit", &sym_init) == 0 && sym_init != NULL) {
+        ((fn_netctl_init_t)sym_init)();
+    }
+    if (sceKernelDlsym(mod, "sceNetCtlGetInfo", &sym_info) == 0 && sym_info != NULL) {
+        Ps4NetCtlInfo info;
+        memset(&info, 0, sizeof(info));
+        if (((fn_netctl_getinfo_t)sym_info)(14, &info) == 0 && info.ip_address[0] != '\0') {
+            snprintf(buf, buf_len, "%s", info.ip_address);
+            return 0;
+        }
     }
     return -1;
 }
