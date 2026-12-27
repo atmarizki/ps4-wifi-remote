@@ -83,7 +83,9 @@ sce_sys/param.sfo: | sce_sys
 assets/ps4_wifi_remote.prx: ../plugin/bin/ps4_wifi_remote.prx | assets
 	cp $< $@
 
-stage_modules: | sce_module sce_sys
+stage_modules:
+	@mkdir -p sce_module sce_sys/about
+	@python3 scripts/make_icon.py sce_sys/icon0.png
 	@LIBC=$$(find $(TOOLCHAIN) -name "libc.prx" | head -n 1); \
 	if [ -n "$$LIBC" ]; then cp "$$LIBC" sce_module/libc.prx; fi
 	@FIOS=$$(find $(TOOLCHAIN) -name "libSceFios2.prx" | head -n 1); \
