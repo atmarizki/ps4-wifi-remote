@@ -6,7 +6,9 @@
 
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
+#define pid_t jbc_pid_t
 #include <jailbreak.h>
+#undef pid_t
 
 #include "ps4_control.h"
 #include "http_server.h"
