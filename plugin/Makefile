@@ -23,7 +23,7 @@ LDFLAGS := -m elf_x86_64 -pie \
            --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib \
            $(TOOLCHAIN)/lib/crtprx.o \
-           -lc -lkernel -lSceNetCtl -lSceSysmodule
+           -lSceLibcInternal -lkernel -lSceNetCtl -lSceSysmodule
 
 SRCS := src/main.c ../shared/ps4_control.c ../shared/http_server.c
 OBJS := $(BUILD_DIR)/main.o $(BUILD_DIR)/ps4_control.o $(BUILD_DIR)/http_server.o
