@@ -48,6 +48,21 @@ jobs:
           fi
           ls -la "$OO_PS4_TOOLCHAIN/lib/crtprx.o"
 
+      - name: Build libjbc (PS4 sandbox escape for installer)
+        run: |
+          git clone --depth 1 https://github.com/sleirsgoevy/ps4-libjbc.git /tmp/ps4-libjbc
+          mkdir -p /tmp/libjbc_obj
+          for f in $(find /tmp/ps4-libjbc -name "*.c" ! -path "*/test/*"); do
+            base=$(basename "$f" .c)
+            clang --target=x86_64-pc-freebsd12-elf -fPIC -O2 \
+              -isysroot "$OO_PS4_TOOLCHAIN" -isystem "$OO_PS4_TOOLCHAIN/include" \
+              -I/tmp/ps4-libjbc -I/tmp/ps4-libjbc/libjbc \
+              -c "$f" -o "/tmp/libjbc_obj/${base}.o"
+          done
+          llvm-ar rcs "$OO_PS4_TOOLCHAIN/lib/libjbc.a" /tmp/libjbc_obj/*.o
+          find /tmp/ps4-libjbc -name "*.h" -exec cp {} "$OO_PS4_TOOLCHAIN/include/" \;
+          ls -la "$OO_PS4_TOOLCHAIN/lib/libjbc.a" "$OO_PS4_TOOLCHAIN/include/libjbc.h"
+
       - name: Build GoldHEN background plugin (.prx)
         run: |
           make -C plugin
