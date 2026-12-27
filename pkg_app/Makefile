@@ -26,7 +26,7 @@ LDFLAGS := -m elf_x86_64 -pie \
            --eh-frame-hdr \
            -L$(TOOLCHAIN)/lib \
            $(TOOLCHAIN)/lib/crt1.o \
-           -lc -lkernel -lSceNetCtl -lSceSystemService -lSceSysmodule
+           -ljbc -lc -lkernel -lSceNetCtl -lSceSystemService -lSceSysmodule
 
 OBJS := $(BUILD_DIR)/main.o $(BUILD_DIR)/ps4_control.o $(BUILD_DIR)/http_server.o
 
