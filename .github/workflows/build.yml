@@ -61,7 +61,7 @@ jobs:
           done
           llvm-ar rcs "$OO_PS4_TOOLCHAIN/lib/libjbc.a" /tmp/libjbc_obj/*.o
           find /tmp/ps4-libjbc -name "*.h" -exec cp {} "$OO_PS4_TOOLCHAIN/include/" \;
-          ls -la "$OO_PS4_TOOLCHAIN/lib/libjbc.a" "$OO_PS4_TOOLCHAIN/include/libjbc.h"
+          ls -la "$OO_PS4_TOOLCHAIN/lib/libjbc.a" "$OO_PS4_TOOLCHAIN/include/jailbreak.h"
 
       - name: Build GoldHEN background plugin (.prx)
         run: |
