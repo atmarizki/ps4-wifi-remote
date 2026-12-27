@@ -6,7 +6,7 @@
 
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
-#include <libjbc.h>
+#include <jailbreak.h>
 
 #include "ps4_control.h"
 #include "http_server.h"
