@@ -43,6 +43,9 @@ static int copy_file(const char *src_path, const char *dst_path) {
 }
 
 static int ensure_plugins_ini_entry(void) {
+    int has_shellui = 0;
+    int has_default = 0;
+
     FILE *f = fopen(PLUGINS_INI_PATH, "rb");
     if (f) {
         fseek(f, 0, SEEK_END);
@@ -53,24 +56,29 @@ static int ensure_plugins_ini_entry(void) {
             if (content) {
                 size_t rd = fread(content, 1, (size_t)sz, f);
                 content[rd] = '\0';
-                int already_present = (strstr(content, DST_PRX_PATH) != NULL);
+                char *p_shell = strstr(content, "[SceShellUI]");
+                char *p_def   = strstr(content, "[default]");
+                if (p_shell && strstr(p_shell, DST_PRX_PATH) != NULL) has_shellui = 1;
+                if (p_def && strstr(p_def, DST_PRX_PATH) != NULL) has_default = 1;
                 free(content);
-                fclose(f);
-                if (already_present) {
-                    return 0; /* Already registered */
-                }
-            } else {
-                fclose(f);
             }
-        } else {
-            fclose(f);
         }
+        fclose(f);
+    }
+
+    if (has_shellui && has_default) {
+        return 0;
     }
 
     FILE *out = fopen(PLUGINS_INI_PATH, "ab");
     if (!out) return -1;
 
-    fprintf(out, "\n[SceShellUI]\n%s\n", DST_PRX_PATH);
+    if (!has_shellui) {
+        fprintf(out, "\n[SceShellUI]\n%s\n", DST_PRX_PATH);
+    }
+    if (!has_default) {
+        fprintf(out, "\n[default]\n%s\n", DST_PRX_PATH);
+    }
     fclose(out);
     chmod(PLUGINS_INI_PATH, 0777);
     return 0;
