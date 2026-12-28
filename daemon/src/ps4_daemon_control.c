@@ -10,7 +10,6 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
-#include <dlfcn.h>
 #include <sys/stat.h>
 
 /* Exact PS4 OrbisNotificationRequest layout (0xC30 bytes) */
@@ -32,9 +31,6 @@ typedef struct {
     char     unk[1024];
 } Ps4NotifyReq;
 
-extern int sceKernelSendNotificationRequest(int device, Ps4NotifyReq *req, size_t size, int blocking);
-extern int sceKernelDlsym(int handle, const char *symbol, void **addrp);
-
 typedef struct {
     uint32_t size;
     int32_t  user_id;
@@ -43,14 +39,24 @@ typedef struct {
     uint32_t check_flag;
 } Ps4LncAppParam;
 
-typedef int (*fn_void_t)(void);
-typedef int (*fn_int_t)(int);
-typedef int32_t (*fn_get_big_app_void_t)(void);
-typedef int32_t (*fn_get_app_id_t)(const char *title_id);
-typedef int32_t (*fn_lnc_kill_t)(uint32_t app_id);
-typedef int32_t (*fn_sys_kill_t)(uint32_t app_id, int32_t opt, int32_t method, int32_t reason);
-typedef uint32_t (*fn_lnc_launch_t)(const char *title_id, const char **argv, Ps4LncAppParam *param);
-typedef int32_t (*fn_get_user_t)(int32_t *user_id);
+/* Direct Sony libSceSystemService & libSceUserService imports (linked via -lSceSystemService -lSceUserService) */
+extern int sceKernelSendNotificationRequest(int device, Ps4NotifyReq *req, size_t size, int blocking);
+
+extern int     sceLncUtilInitialize(void);
+extern int32_t sceLncUtilGetAppIdOfBigApp(void);
+extern int32_t sceSystemServiceGetAppIdOfBigApp(void);
+extern int32_t sceLncUtilLaunchApp(const char *title_id, const char **argv, Ps4LncAppParam *param);
+extern int32_t sceLncUtilKillApp(uint32_t app_id);
+extern int32_t sceLncUtilForceKillApp(uint32_t app_id);
+extern int32_t sceSystemServiceKillApp(uint32_t app_id, int32_t opt, int32_t method, int32_t reason);
+
+extern int sceSystemStateMgrTurnOff(void);
+extern int sceSystemStateMgrEnterStandby(int mode);
+extern int sceSystemStateMgrReboot(void);
+
+extern int sceUserServiceInitialize(void *param);
+extern int sceUserServiceGetForegroundUser(int32_t *user_id);
+extern int sceUserServiceGetInitialUser(int32_t *user_id);
 
 static void clog(const char *fmt, ...) {
     int fd = open("/data/ps4_wifi_remote/daemon.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
@@ -80,134 +86,25 @@ static long ps4_syscall4(long num, long a1, long a2, long a3, long a4) {
     return ret;
 }
 
-static int dynlib_load_prx(const char *name, int *out_handle) {
-    int h = -1;
-    long rc = ps4_syscall4(594, (long)name, 0, (long)&h, 0);
-    if (rc == 0 && h >= 0) {
-        *out_handle = h;
-        return 0;
-    }
-    return -1;
-}
-
-static int dynlib_dlsym(int handle, const char *sym, void **out_addr) {
-    void *addr = NULL;
-    if (sceKernelDlsym(handle, sym, &addr) == 0 && addr != NULL) {
-        *out_addr = addr;
-        return 0;
-    }
-    long rc = ps4_syscall4(591, (long)handle, (long)sym, (long)&addr, 0);
-    if (rc == 0 && addr != NULL) {
-        *out_addr = addr;
-        return 0;
-    }
-    return -1;
-}
-
-static void *g_dl_sys_service = NULL;
-static void *g_dl_sys_core = NULL;
-static void *g_dl_user_service = NULL;
-static int g_dl_inited = 0;
-
-static int g_prx_sys_service = -1;
-static int g_prx_sys_core = -1;
-static int g_prx_user_service = -1;
 static int g_lnc_inited = 0;
-
-static void init_dl_handles(void) {
-    if (g_dl_inited) return;
-    g_dl_inited = 1;
-
-    g_dl_sys_service = dlopen("libSceSystemService.sprx", RTLD_LAZY);
-    if (!g_dl_sys_service) g_dl_sys_service = dlopen("/system/common/lib/libSceSystemService.sprx", RTLD_LAZY);
-
-    g_dl_sys_core = dlopen("libSceSysCore.sprx", RTLD_LAZY);
-    if (!g_dl_sys_core) g_dl_sys_core = dlopen("/system/common/lib/libSceSysCore.sprx", RTLD_LAZY);
-
-    g_dl_user_service = dlopen("libSceUserService.sprx", RTLD_LAZY);
-    if (!g_dl_user_service) g_dl_user_service = dlopen("/system/common/lib/libSceUserService.sprx", RTLD_LAZY);
-
-    clog("dlopen: sys_service=%p sys_core=%p user_service=%p",
-         g_dl_sys_service, g_dl_sys_core, g_dl_user_service);
-}
-
-static void *resolve_sys_sym(const char *sym_name) {
-    init_dl_handles();
-    void *sym = NULL;
-
-    if (g_dl_sys_service) {
-        sym = dlsym(g_dl_sys_service, sym_name);
-        if (sym) return sym;
-    }
-    if (g_dl_sys_core) {
-        sym = dlsym(g_dl_sys_core, sym_name);
-        if (sym) return sym;
-    }
-    sym = dlsym(RTLD_DEFAULT, sym_name);
-    if (sym) return sym;
-
-    if (g_prx_sys_service < 0) {
-        int h = -1;
-        if (dynlib_load_prx("libSceSystemService.sprx", &h) == 0 ||
-            dynlib_load_prx("/system/common/lib/libSceSystemService.sprx", &h) == 0) {
-            g_prx_sys_service = h;
-        }
-    }
-    if (g_prx_sys_service >= 0 && dynlib_dlsym(g_prx_sys_service, sym_name, &sym) == 0 && sym != NULL) {
-        return sym;
-    }
-
-    if (g_prx_sys_core < 0) {
-        int h = -1;
-        if (dynlib_load_prx("libSceSysCore.sprx", &h) == 0 ||
-            dynlib_load_prx("/system/common/lib/libSceSysCore.sprx", &h) == 0) {
-            g_prx_sys_core = h;
-        }
-    }
-    if (g_prx_sys_core >= 0 && dynlib_dlsym(g_prx_sys_core, sym_name, &sym) == 0 && sym != NULL) {
-        return sym;
-    }
-
-    return NULL;
-}
+static int g_user_inited = 0;
 
 static void ensure_lnc_initialized(void) {
-    if (g_lnc_inited) return;
-    g_lnc_inited = 1;
-    void *sym = resolve_sys_sym("sceLncUtilInitialize");
-    if (sym) {
-        int rc = ((fn_void_t)sym)();
-        clog("sceLncUtilInitialize rc=0x%x", (unsigned)rc);
+    if (!g_lnc_inited) {
+        int rc = sceLncUtilInitialize();
+        clog("sceLncUtilInitialize -> 0x%x", (unsigned)rc);
+        g_lnc_inited = 1;
     }
 }
 
 static int32_t get_active_user_id(void) {
-    init_dl_handles();
+    if (!g_user_inited) {
+        (void)sceUserServiceInitialize(NULL);
+        g_user_inited = 1;
+    }
     int32_t uid = -1;
-    void *sym = NULL;
-
-    if (g_dl_user_service) {
-        sym = dlsym(g_dl_user_service, "sceUserServiceGetForegroundUser");
-        if (sym && ((fn_get_user_t)sym)(&uid) == 0 && uid > 0) return uid;
-        sym = dlsym(g_dl_user_service, "sceUserServiceGetInitialUser");
-        if (sym && ((fn_get_user_t)sym)(&uid) == 0 && uid > 0) return uid;
-    }
-
-    if (g_prx_user_service < 0) {
-        int h = -1;
-        if (dynlib_load_prx("libSceUserService.sprx", &h) == 0 ||
-            dynlib_load_prx("/system/common/lib/libSceUserService.sprx", &h) == 0) {
-            g_prx_user_service = h;
-        }
-    }
-    if (g_prx_user_service >= 0) {
-        if (dynlib_dlsym(g_prx_user_service, "sceUserServiceGetForegroundUser", &sym) == 0 && sym != NULL) {
-            if (((fn_get_user_t)sym)(&uid) == 0 && uid > 0) return uid;
-        }
-        if (dynlib_dlsym(g_prx_user_service, "sceUserServiceGetInitialUser", &sym) == 0 && sym != NULL) {
-            if (((fn_get_user_t)sym)(&uid) == 0 && uid > 0) return uid;
-        }
-    }
+    if (sceUserServiceGetForegroundUser(&uid) == 0 && uid > 0) return uid;
+    if (sceUserServiceGetInitialUser(&uid) == 0 && uid > 0) return uid;
     return -1;
 }
 
@@ -387,13 +284,6 @@ int ps4_launch_game(const char *title_id) {
     if (!is_valid_title_id(title_id)) return -1;
     ensure_lnc_initialized();
 
-    void *sym = resolve_sys_sym("sceLncUtilLaunchApp");
-    if (!sym) sym = resolve_sys_sym("sceSystemServiceLaunchApp");
-    if (!sym) {
-        clog("launch: neither sceLncUtilLaunchApp nor sceSystemServiceLaunchApp found");
-        return -3;
-    }
-
     Ps4LncAppParam param;
     memset(&param, 0, sizeof(param));
     param.size = sizeof(Ps4LncAppParam);
@@ -402,37 +292,33 @@ int ps4_launch_game(const char *title_id) {
     param.crash_report = 0;
     param.check_flag = 2;
 
-    uint32_t res = ((fn_lnc_launch_t)sym)(title_id, NULL, &param);
-    clog("launch(%s, uid=%d) -> 0x%x", title_id, (int)param.user_id, (unsigned)res);
-    return ((int32_t)res < 0) ? (int)res : 0;
+    int32_t res = sceLncUtilLaunchApp(title_id, NULL, &param);
+    clog("sceLncUtilLaunchApp(%s, uid=%d) -> 0x%x", title_id, (int)param.user_id, (unsigned)res);
+    return (res < 0) ? (int)res : 0;
 }
 
 int ps4_close_running_game(void) {
     ensure_lnc_initialized();
 
-    int32_t app_id = 0;
-    void *sym = resolve_sys_sym("sceLncUtilGetAppIdOfRunningBigApp");
-    if (sym) {
-        app_id = ((fn_get_big_app_void_t)sym)();
-        clog("GetAppIdOfRunningBigApp -> 0x%x", (unsigned)app_id);
-    } else {
-        clog("close: sceLncUtilGetAppIdOfRunningBigApp not found");
+    int32_t app_id = sceLncUtilGetAppIdOfBigApp();
+    clog("sceLncUtilGetAppIdOfBigApp -> 0x%x", (unsigned)app_id);
+    if (app_id <= 0) {
+        app_id = sceSystemServiceGetAppIdOfBigApp();
+        clog("sceSystemServiceGetAppIdOfBigApp -> 0x%x", (unsigned)app_id);
     }
     if (app_id <= 0) return 0;
 
-    sym = resolve_sys_sym("sceLncUtilKillApp");
-    if (sym) {
-        int rc = ((fn_lnc_kill_t)sym)((uint32_t)app_id);
-        clog("sceLncUtilKillApp(0x%x) -> 0x%x", (unsigned)app_id, (unsigned)rc);
-        if (rc == 0) return 1;
-    }
-    sym = resolve_sys_sym("sceSystemServiceKillApp");
-    if (sym) {
-        int rc = ((fn_sys_kill_t)sym)((uint32_t)app_id, -1, 0, 0);
-        clog("sceSystemServiceKillApp(0x%x) -> 0x%x", (unsigned)app_id, (unsigned)rc);
-        if (rc == 0) return 1;
-    }
-    return -2;
+    int32_t rc = sceLncUtilKillApp((uint32_t)app_id);
+    clog("sceLncUtilKillApp(0x%x) -> 0x%x", (unsigned)app_id, (unsigned)rc);
+    if (rc == 0) return 1;
+
+    rc = sceLncUtilForceKillApp((uint32_t)app_id);
+    clog("sceLncUtilForceKillApp(0x%x) -> 0x%x", (unsigned)app_id, (unsigned)rc);
+    if (rc == 0) return 1;
+
+    rc = sceSystemServiceKillApp((uint32_t)app_id, -1, 0, 0);
+    clog("sceSystemServiceKillApp(0x%x) -> 0x%x", (unsigned)app_id, (unsigned)rc);
+    return (rc == 0) ? 1 : -2;
 }
 
 static int call_syscore_fallback(int is_reboot) {
@@ -453,33 +339,22 @@ int ps4_power_action_safe(Ps4PowerAction action, int close_game_first) {
         }
     }
 
-    void *sym = NULL;
+    int rc = -1;
     if (action == PS4_POWER_SHUTDOWN) {
-        sym = resolve_sys_sym("sceSystemStateMgrTurnOff");
-        if (sym) {
-            int rc = ((fn_void_t)sym)();
-            clog("sceSystemStateMgrTurnOff -> 0x%x", (unsigned)rc);
-            return rc;
-        }
+        rc = sceSystemStateMgrTurnOff();
+        clog("sceSystemStateMgrTurnOff -> 0x%x", (unsigned)rc);
+        if (rc == 0) return 0;
+        return call_syscore_fallback(0);
     } else if (action == PS4_POWER_RESTMODE) {
-        sym = resolve_sys_sym("sceSystemStateMgrEnterStandby");
-        if (sym) {
-            int rc = ((fn_int_t)sym)(0);
-            clog("sceSystemStateMgrEnterStandby -> 0x%x", (unsigned)rc);
-            return rc;
-        }
+        rc = sceSystemStateMgrEnterStandby(0);
+        clog("sceSystemStateMgrEnterStandby -> 0x%x", (unsigned)rc);
+        return rc;
     } else if (action == PS4_POWER_REBOOT) {
-        sym = resolve_sys_sym("sceSystemStateMgrReboot");
-        if (sym) {
-            int rc = ((fn_void_t)sym)();
-            clog("sceSystemStateMgrReboot -> 0x%x", (unsigned)rc);
-            return rc;
-        }
+        rc = sceSystemStateMgrReboot();
+        clog("sceSystemStateMgrReboot -> 0x%x", (unsigned)rc);
+        if (rc == 0) return 0;
+        return call_syscore_fallback(1);
     }
-    clog("power action %d: no StateMgr symbol found, using fallback", (int)action);
-
-    if (action == PS4_POWER_REBOOT) return call_syscore_fallback(1);
-    if (action == PS4_POWER_SHUTDOWN) return call_syscore_fallback(0);
     return -1;
 }
 
