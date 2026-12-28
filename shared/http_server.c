@@ -599,8 +599,9 @@ int http_server_run_blocking(int port) {
                     Ps4PowerAction act = g_pending_power_action;
                     g_pending_power_valid = 0;
                     usleep(400000);
-                    ps4_power_action_safe(act, 1);
-                    break;
+                    if (ps4_power_action_safe(act, 1) == 0) {
+                        break;
+                    }
                 }
             }
         }
