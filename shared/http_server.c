@@ -16,19 +16,25 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 static void dlog(const char *fmt, ...) {
-    FILE *f = fopen(PS4_REMOTE_DATA_DIR "/daemon.log", "a");
-    if (!f) return;
+    int fd = open(PS4_REMOTE_DATA_DIR "/daemon.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return;
+    char buf[256];
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    fprintf(f, "\n");
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
     va_end(ap);
-    fclose(f);
+    if (n > 0) {
+        if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2;
+        buf[n++] = '\n';
+        (void)write(fd, buf, (size_t)n);
+    }
+    close(fd);
 }
 
 #define MAX_HEADER_SIZE   4096
@@ -52,40 +58,55 @@ static int g_warned_5m = 0;
 static int g_warned_1m = 0;
 static int g_warned_15s = 0;
 
+static volatile int g_pending_power_valid = 0;
+static Ps4PowerAction g_pending_power_action = PS4_POWER_SHUTDOWN;
+
+static void check_timer_once(void) {
+    int trigger_now = 0;
+    Ps4PowerAction trigger_action = PS4_POWER_SHUTDOWN;
+    const char *warn_msg = NULL;
+
+    pthread_mutex_lock(&g_timer_mtx);
+    if (g_timer_active) {
+        time_t now = time(NULL);
+        long rem = (long)(g_timer_end_ts - now);
+
+        if (rem <= 0) {
+            g_timer_active = 0;
+            trigger_now = 1;
+            trigger_action = g_timer_action;
+        } else if (rem <= 15 && !g_warned_15s) {
+            g_warned_15s = 1;
+            g_warned_1m = 1;
+            g_warned_5m = 1;
+            warn_msg = "Timer PS4: Menutup game & mematikan PS4 dalam 15 detik...";
+        } else if (rem <= 60 && !g_warned_1m) {
+            g_warned_1m = 1;
+            g_warned_5m = 1;
+            warn_msg = "Timer PS4: PS4 akan mati dalam 1 menit! Segera SAVE game!";
+        } else if (rem <= 300 && !g_warned_5m) {
+            g_warned_5m = 1;
+            warn_msg = "Timer PS4: PS4 akan mati dalam 5 menit. Segera SAVE game Anda!";
+        }
+    }
+    pthread_mutex_unlock(&g_timer_mtx);
+
+    if (warn_msg) {
+        ps4_send_notification(warn_msg, "cxml://psnotification/tex_icon_system");
+    }
+    if (trigger_now) {
+        ps4_send_notification("Timer selesai: Menutup game lalu mematikan PS4 dengan aman...",
+                              "cxml://psnotification/tex_icon_system");
+        ps4_power_action_safe(trigger_action, 1);
+        g_running = 0;
+    }
+}
+
 static void *timer_thread_fn(void *arg) {
     (void)arg;
     while (g_running) {
         sleep(1);
-        int trigger_now = 0;
-        Ps4PowerAction trigger_action = PS4_POWER_SHUTDOWN;
-        const char *warn_msg = NULL;
-
-        pthread_mutex_lock(&g_timer_mtx);
-        if (g_timer_active) {
-            long rem = (long)(g_timer_end_ts - time(NULL));
-            if (rem <= 0) {
-                g_timer_active = 0;
-                trigger_now = 1;
-                trigger_action = g_timer_action;
-            } else if (rem <= 15 && !g_warned_15s) {
-                g_warned_15s = g_warned_1m = g_warned_5m = 1;
-                warn_msg = "Timer PS4: Menutup game & mematikan PS4 dalam 15 detik...";
-            } else if (rem <= 60 && !g_warned_1m) {
-                g_warned_1m = g_warned_5m = 1;
-                warn_msg = "Timer PS4: PS4 akan mati dalam 1 menit! Segera SAVE game!";
-            } else if (rem <= 300 && !g_warned_5m) {
-                g_warned_5m = 1;
-                warn_msg = "Timer PS4: PS4 akan mati dalam 5 menit. Segera SAVE game Anda!";
-            }
-        }
-        pthread_mutex_unlock(&g_timer_mtx);
-
-        if (warn_msg) ps4_send_notification(warn_msg, "cxml://psnotification/tex_icon_system");
-        if (trigger_now) {
-            ps4_send_notification("Timer selesai: Menutup game lalu mematikan PS4 dengan aman...", "cxml://psnotification/tex_icon_system");
-            ps4_power_action_safe(trigger_action, 1);
-            break;
-        }
+        check_timer_once();
     }
     return NULL;
 }
@@ -387,8 +408,15 @@ static void handle_power(int fd, const char *body) {
 
     send_json(fd, 200, "{\"ok\":true}");
     ps4_send_notification(notice, "cxml://psnotification/tex_icon_system");
-    pthread_t pt;
-    if (pthread_create(&pt, NULL, async_power_thread, (void *)(intptr_t)act) == 0) pthread_detach(pt);
+    if (g_thread_started) {
+        pthread_t pt;
+        if (pthread_create(&pt, NULL, async_power_thread, (void *)(intptr_t)act) == 0) {
+            pthread_detach(pt);
+        }
+    } else {
+        g_pending_power_action = act;
+        g_pending_power_valid = 1;
+    }
 }
 
 static size_t parse_content_length(const char *headers) {
@@ -515,6 +543,76 @@ static void *server_thread_fn(void *arg) {
 
     if (g_listen_fd >= 0) { close(g_listen_fd); g_listen_fd = -1; }
     return NULL;
+}
+
+int http_server_run_blocking(int port) {
+    ensure_data_dir();
+    g_port = (port > 0) ? port : PS4_REMOTE_PORT;
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        dlog("socket failed errno=%d", errno);
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)g_port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        dlog("bind(%d) failed errno=%d", g_port, errno);
+        close(fd);
+        return -2;
+    }
+
+    if (listen(fd, 8) < 0) {
+        dlog("listen failed errno=%d", errno);
+        close(fd);
+        return -3;
+    }
+
+    g_listen_fd = fd;
+    g_running = 1;
+    dlog("blocking server listening on port %d fd=%d", g_port, fd);
+
+    while (g_running) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(g_listen_fd, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+
+        int sel = select(g_listen_fd + 1, &rfds, NULL, NULL, &tv);
+        if (sel > 0 && FD_ISSET(g_listen_fd, &rfds)) {
+            struct sockaddr_in client_addr;
+            socklen_t client_len = sizeof(client_addr);
+            int client_fd = accept(g_listen_fd, (struct sockaddr *)&client_addr, &client_len);
+            if (client_fd >= 0) {
+                handle_client(client_fd);
+                if (g_pending_power_valid) {
+                    Ps4PowerAction act = g_pending_power_action;
+                    g_pending_power_valid = 0;
+                    usleep(400000);
+                    ps4_power_action_safe(act, 1);
+                    break;
+                }
+            }
+        }
+        check_timer_once();
+    }
+
+    if (g_listen_fd >= 0) {
+        close(g_listen_fd);
+        g_listen_fd = -1;
+    }
+    g_running = 0;
+    return 0;
 }
 
 int http_server_start(int port) {
