@@ -13,6 +13,7 @@ extern "C" {
  * Returns 0 on success, negative on error.
  */
 int http_server_start(int port);
+int http_server_run_blocking(int port);
 
 /**
  * Stop the HTTP server cleanly and close listening socket.
