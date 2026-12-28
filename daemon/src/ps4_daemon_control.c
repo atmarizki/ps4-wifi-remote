@@ -59,6 +59,8 @@ typedef int32_t (*fn_get_user_t)(int32_t *user_id);
 typedef int (*fn_netctl_getinfo_t)(int code, Ps4NetCtlInfo *info);
 
 static int g_sys_service_mod = -1;
+static int g_lnc_mod = -1;
+static int g_lnc_inited = 0;
 static int g_user_service_mod = -1;
 
 static int get_sys_service_module(void) {
@@ -68,6 +70,26 @@ static int get_sys_service_module(void) {
         g_sys_service_mod = sceKernelLoadStartModule("libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
     }
     return g_sys_service_mod;
+}
+
+static int get_lnc_module(void) {
+    if (g_lnc_mod < 0) {
+        g_lnc_mod = sceKernelLoadStartModule("/system/common/lib/libSceLncUtil.sprx", 0, NULL, 0, NULL, NULL);
+        if (g_lnc_mod < 0) {
+            g_lnc_mod = sceKernelLoadStartModule("libSceLncUtil.sprx", 0, NULL, 0, NULL, NULL);
+        }
+        if (g_lnc_mod < 0) {
+            g_lnc_mod = get_sys_service_module();
+        }
+    }
+    if (g_lnc_mod >= 0 && !g_lnc_inited) {
+        void *sym = NULL;
+        if (sceKernelDlsym(g_lnc_mod, "sceLncUtilInitialize", &sym) == 0 && sym != NULL) {
+            ((fn_void_t)sym)();
+        }
+        g_lnc_inited = 1;
+    }
+    return g_lnc_mod;
 }
 
 static int32_t get_active_user_id(void) {
@@ -202,56 +224,11 @@ int ps4_get_game_icon_path(const char *title_id, char *out_path, size_t path_len
     return -1;
 }
 
-static int32_t query_app_id_for_title(const char *title_id) {
-    int mod = get_sys_service_module();
-    if (mod < 0) return -1;
-    void *sym = NULL;
-    if (sceKernelDlsym(mod, "sceLncUtilGetAppId", &sym) == 0 && sym != NULL) {
-        return ((fn_get_app_id_t)sym)(title_id);
-    }
-    return -1;
-}
-
 int32_t ps4_get_running_game(char *out_title_id, size_t tid_len, char *out_title, size_t title_len) {
+    /* Keep /api/status non-blocking & instant; controller uses DDP UDP 987 for live running game */
     if (out_title_id && tid_len) out_title_id[0] = '\0';
     if (out_title && title_len) out_title[0] = '\0';
-
-    int mod = get_sys_service_module();
-    uint32_t big_app_id = 0;
-    int have_big = 0;
-
-    if (mod >= 0) {
-        void *sym = NULL;
-        if (sceKernelDlsym(mod, "sceLncUtilGetAppIdOfRunningBigApp", &sym) == 0 && sym != NULL) {
-            if (((fn_get_big_app_t)sym)(&big_app_id) == 0 && big_app_id > 0) have_big = 1;
-        }
-    }
-
-    const char *dirs[] = { "/user/appmeta", "/system_data/priv/appmeta" };
-    for (int d = 0; d < 2; d++) {
-        DIR *dp = opendir(dirs[d]);
-        if (!dp) continue;
-        struct dirent *de;
-        while ((de = readdir(dp)) != NULL) {
-            if (!is_valid_title_id(de->d_name)) continue;
-            if (strcmp(de->d_name, "WRMT00001") == 0) continue;
-
-            int32_t aid = query_app_id_for_title(de->d_name);
-            if (aid > 0 && (!have_big || (uint32_t)aid == big_app_id)) {
-                char sfo[256];
-                snprintf(sfo, sizeof(sfo), "%s/%s/param.sfo", dirs[d], de->d_name);
-                char t[128] = {0}, tid[16] = {0}, cat[8] = {0};
-                parse_param_sfo(sfo, t, sizeof(t), tid, sizeof(tid), cat, sizeof(cat));
-                if (out_title_id && tid_len) snprintf(out_title_id, tid_len, "%s", de->d_name);
-                if (out_title && title_len) snprintf(out_title, title_len, "%s", t[0] ? t : de->d_name);
-                closedir(dp);
-                return aid;
-            }
-        }
-        closedir(dp);
-    }
-
-    return have_big ? (int32_t)big_app_id : 0;
+    return 0;
 }
 
 static int compare_games(const void *a, const void *b) {
@@ -297,8 +274,7 @@ int ps4_list_games(Ps4GameInfo *out_games, int max_games) {
 
             char icon_path[256];
             g.has_icon = (ps4_get_game_icon_path(g.title_id, icon_path, sizeof(icon_path)) == 0) ? 1 : 0;
-            int32_t aid = query_app_id_for_title(g.title_id);
-            g.is_running = (aid > 0) ? 1 : 0;
+            g.is_running = 0;
 
             out_games[count++] = g;
         }
@@ -311,7 +287,7 @@ int ps4_list_games(Ps4GameInfo *out_games, int max_games) {
 
 int ps4_launch_game(const char *title_id) {
     if (!is_valid_title_id(title_id)) return -1;
-    int mod = get_sys_service_module();
+    int mod = get_lnc_module();
     if (mod < 0) return -2;
 
     void *sym = NULL;
@@ -330,19 +306,25 @@ int ps4_launch_game(const char *title_id) {
 }
 
 int ps4_close_running_game(void) {
-    char tid[16] = {0}, title[128] = {0};
-    int32_t app_id = ps4_get_running_game(tid, sizeof(tid), title, sizeof(title));
-    if (app_id <= 0) return 0;
-
-    int mod = get_sys_service_module();
+    int mod = get_lnc_module();
     if (mod < 0) return -1;
 
+    uint32_t big_app_id = 0;
     void *sym = NULL;
-    if (sceKernelDlsym(mod, "sceLncUtilKillApp", &sym) == 0 && sym != NULL) {
-        if (((fn_lnc_kill_t)sym)((uint32_t)app_id) == 0) return 1;
+    if (sceKernelDlsym(mod, "sceLncUtilGetAppIdOfRunningBigApp", &sym) == 0 && sym != NULL) {
+        if (((fn_get_big_app_t)sym)(&big_app_id) != 0 || big_app_id == 0) {
+            return 0;
+        }
     }
-    if (sceKernelDlsym(mod, "sceSystemServiceKillApp", &sym) == 0 && sym != NULL) {
-        if (((fn_sys_kill_t)sym)((uint32_t)app_id, -1, 0, 0) == 0) return 1;
+    if (big_app_id == 0) return 0;
+
+    sym = NULL;
+    if (sceKernelDlsym(mod, "sceLncUtilKillApp", &sym) == 0 && sym != NULL) {
+        if (((fn_lnc_kill_t)sym)(big_app_id) == 0) return 1;
+    }
+    int sys = get_sys_service_module();
+    if (sys >= 0 && sceKernelDlsym(sys, "sceSystemServiceKillApp", &sym) == 0 && sym != NULL) {
+        if (((fn_sys_kill_t)sym)(big_app_id, -1, 0, 0) == 0) return 1;
     }
     return -2;
 }
