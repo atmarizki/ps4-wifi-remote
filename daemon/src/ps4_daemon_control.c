@@ -32,6 +32,7 @@ typedef struct {
 } Ps4NotifyReq;
 
 extern int sceKernelSendNotificationRequest(int device, Ps4NotifyReq *req, size_t size, int blocking);
+extern int sceKernelDlsym(int handle, const char *symbol, void **addrp);
 
 typedef struct {
     uint32_t size;
@@ -90,6 +91,10 @@ static int dynlib_load_prx(const char *name, int *out_handle) {
 
 static int dynlib_dlsym(int handle, const char *sym, void **out_addr) {
     void *addr = NULL;
+    if (sceKernelDlsym(handle, sym, &addr) == 0 && addr != NULL) {
+        *out_addr = addr;
+        return 0;
+    }
     long rc = ps4_syscall4(591, (long)handle, (long)sym, (long)&addr, 0);
     if (rc == 0 && addr != NULL) {
         *out_addr = addr;
@@ -99,8 +104,21 @@ static int dynlib_dlsym(int handle, const char *sym, void **out_addr) {
 }
 
 static int g_sys_service_mod = -1;
+static int g_sys_core_mod = -1;
 static int g_lnc_inited = 0;
 static int g_user_service_mod = -1;
+
+static int get_sys_core_module(void) {
+    if (g_sys_core_mod >= 0) return g_sys_core_mod;
+    int h = -1;
+    if (dynlib_load_prx("libSceSysCore.sprx", &h) == 0) {
+        g_sys_core_mod = h;
+    } else if (dynlib_load_prx("/system/common/lib/libSceSysCore.sprx", &h) == 0) {
+        g_sys_core_mod = h;
+    }
+    clog("sys_core_mod=%d", g_sys_core_mod);
+    return g_sys_core_mod;
+}
 
 static int get_sys_service_module(void) {
     if (g_sys_service_mod >= 0) return g_sys_service_mod;
@@ -391,17 +409,32 @@ int ps4_power_action_safe(Ps4PowerAction action, int close_game_first) {
         }
     }
 
-    int mod = get_sys_service_module();
-    if (mod >= 0) {
+    int mods[2] = { get_sys_service_module(), get_sys_core_module() };
+    for (int i = 0; i < 2; i++) {
+        int mod = mods[i];
+        if (mod < 0) continue;
         void *sym = NULL;
         if (action == PS4_POWER_SHUTDOWN) {
-            if (dynlib_dlsym(mod, "sceSystemStateMgrTurnOff", &sym) == 0 && sym != NULL) return ((fn_void_t)sym)();
+            if (dynlib_dlsym(mod, "sceSystemStateMgrTurnOff", &sym) == 0 && sym != NULL) {
+                int rc = ((fn_void_t)sym)();
+                clog("sceSystemStateMgrTurnOff(mod=%d) -> 0x%x", mod, (unsigned)rc);
+                return rc;
+            }
         } else if (action == PS4_POWER_RESTMODE) {
-            if (dynlib_dlsym(mod, "sceSystemStateMgrEnterStandby", &sym) == 0 && sym != NULL) return ((fn_int_t)sym)(0);
+            if (dynlib_dlsym(mod, "sceSystemStateMgrEnterStandby", &sym) == 0 && sym != NULL) {
+                int rc = ((fn_int_t)sym)(0);
+                clog("sceSystemStateMgrEnterStandby(mod=%d) -> 0x%x", mod, (unsigned)rc);
+                return rc;
+            }
         } else if (action == PS4_POWER_REBOOT) {
-            if (dynlib_dlsym(mod, "sceSystemStateMgrReboot", &sym) == 0 && sym != NULL) return ((fn_void_t)sym)();
+            if (dynlib_dlsym(mod, "sceSystemStateMgrReboot", &sym) == 0 && sym != NULL) {
+                int rc = ((fn_void_t)sym)();
+                clog("sceSystemStateMgrReboot(mod=%d) -> 0x%x", mod, (unsigned)rc);
+                return rc;
+            }
         }
     }
+    clog("power action %d: no StateMgr symbol found, using fallback", (int)action);
 
     if (action == PS4_POWER_REBOOT) return call_syscore_fallback(1);
     if (action == PS4_POWER_SHUTDOWN) return call_syscore_fallback(0);
