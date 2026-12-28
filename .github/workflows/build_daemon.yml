@@ -1,0 +1,69 @@
+name: Build PS4 WiFi Remote Daemon (.elf + elfldr)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - "daemon/**"
+      - "shared/**"
+      - ".github/workflows/build_daemon.yml"
+  workflow_dispatch:
+
+jobs:
+  build-daemon:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies (LLVM/Clang 18)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make curl jq unzip tar
+
+      - name: Download and setup ps4-payload-dev/sdk
+        run: |
+          mkdir -p /opt/ps4-payload-sdk
+          SDK_URL=$(curl -s https://api.github.com/repos/ps4-payload-dev/sdk/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".zip") or endswith(".tar.gz")) | .browser_download_url' | head -n 1)
+          echo "Downloading ps4-payload-sdk from: $SDK_URL"
+          curl -L "$SDK_URL" -o /tmp/ps4-sdk.pkg
+          if echo "$SDK_URL" | grep -q '\.zip$'; then
+            unzip -q /tmp/ps4-sdk.pkg -d /opt/ps4-payload-sdk
+          else
+            tar -xzf /tmp/ps4-sdk.pkg -C /opt/ps4-payload-sdk
+          fi
+          SDK_DIR=$(dirname "$(dirname "$(find /opt/ps4-payload-sdk -name "orbis.mk" | head -n 1)")")
+          echo "Detected PS4_PAYLOAD_SDK=$SDK_DIR"
+          echo "PS4_PAYLOAD_SDK=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Build PS4 Background Daemon (ps4_wifi_remote.elf)
+        run: |
+          make -C daemon
+          ls -la daemon/ps4_wifi_remote.elf
+
+      - name: Download official elfldr.bin (for GoldHEN port 9090)
+        run: |
+          mkdir -p daemon/out
+          cp daemon/ps4_wifi_remote.elf daemon/out/ps4_wifi_remote.elf
+          ELFLDR_URL=$(curl -s https://api.github.com/repos/ps4-payload-dev/elfldr/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".bin") or endswith(".zip")) | .browser_download_url' | head -n 1)
+          echo "Downloading elfldr from: $ELFLDR_URL"
+          curl -L "$ELFLDR_URL" -o /tmp/elfldr_dl
+          if echo "$ELFLDR_URL" | grep -q '\.zip$'; then
+            unzip -q /tmp/elfldr_dl -d /tmp/elfldr_ext
+            BIN_FILE=$(find /tmp/elfldr_ext -name "*elfldr*.bin" | head -n 1)
+            cp "$BIN_FILE" daemon/out/elfldr.bin
+          else
+            cp /tmp/elfldr_dl daemon/out/elfldr.bin
+          fi
+          ls -la daemon/out/
+
+      - name: Upload PS4-WiFi-Remote-Daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4-WiFi-Remote-Daemon
+          path: |
+            daemon/out/ps4_wifi_remote.elf
+            daemon/out/elfldr.bin
