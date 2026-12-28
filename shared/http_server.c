@@ -14,9 +14,22 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/time.h>
+#include <stdarg.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+
+static void dlog(const char *fmt, ...) {
+    FILE *f = fopen(PS4_REMOTE_DATA_DIR "/daemon.log", "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    fprintf(f, "\n");
+    va_end(ap);
+    fclose(f);
+}
 
 #define MAX_HEADER_SIZE   4096
 #define MAX_UPLOAD_SIZE   (256 * 1024)
@@ -146,8 +159,12 @@ static int send_all(int fd, const void *buf, size_t len) {
     const char *p = (const char *)buf;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, 0);
-        if (n <= 0) return -1;
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
         sent += (size_t)n;
     }
     return 0;
@@ -383,18 +400,29 @@ static size_t parse_content_length(const char *headers) {
     return 0;
 }
 
-static void handle_client(int client_fd) {
-    struct timeval tv = { 5, 0 };
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+static ssize_t read_with_timeout(int fd, void *buf, size_t len, int timeout_sec) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
+    int sel = select(fd + 1, &rfds, NULL, NULL, &tv);
+    if (sel <= 0) return sel;
+    return read(fd, buf, len);
+}
 
+static void handle_client(int client_fd) {
     char *header_buf = (char *)malloc(MAX_HEADER_SIZE + 1);
     if (!header_buf) { close(client_fd); return; }
 
     size_t total_read = 0; char *header_end = NULL;
     while (total_read < MAX_HEADER_SIZE) {
-        ssize_t n = recv(client_fd, header_buf + total_read, MAX_HEADER_SIZE - total_read, 0);
-        if (n <= 0) break;
+        ssize_t n = read_with_timeout(client_fd, header_buf + total_read, MAX_HEADER_SIZE - total_read, 5);
+        if (n <= 0) {
+            if (total_read == 0) dlog("read_hdr n=%ld errno=%d", (long)n, errno);
+            break;
+        }
         total_read += (size_t)n;
         header_buf[total_read] = '\0';
         header_end = strstr(header_buf, "\r\n\r\n");
@@ -422,7 +450,7 @@ static void handle_client(int client_fd) {
         if (copy_len > 0) memcpy(body, header_buf + header_len, copy_len);
         size_t got = copy_len;
         while (got < content_length) {
-            ssize_t n = recv(client_fd, body + got, content_length - got, 0);
+            ssize_t n = read_with_timeout(client_fd, body + got, content_length - got, 5);
             if (n <= 0) break;
             got += (size_t)n;
         }
@@ -445,6 +473,10 @@ static void handle_client(int client_fd) {
     else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/game/close") == 0) handle_game_close(client_fd);
     else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/timer/start") == 0) handle_timer_start(client_fd, body_str);
     else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/timer/cancel") == 0) handle_timer_cancel(client_fd);
+    else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/quit") == 0) {
+        send_json(client_fd, 200, "{\"ok\":true,\"quitting\":true}");
+        g_running = 0;
+    }
     else send_response(client_fd, 404, "Not Found", "text/plain", "Not Found", 9);
 
     if (body) free(body);
@@ -468,6 +500,7 @@ static void *server_thread_fn(void *arg) {
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); g_running = 0; return NULL; }
     if (listen(fd, 8) < 0) { close(fd); g_running = 0; return NULL; }
+    dlog("server listening on port %d fd=%d", g_port, fd);
     g_listen_fd = fd;
 
     if (pthread_create(&g_timer_thread, NULL, timer_thread_fn, NULL) == 0) g_timer_thread_started = 1;
